@@ -570,6 +570,10 @@ Position& Position::set(
     chess960   = isChess960 || v->chess960;
     tsumeMode  = Options["TsumeMode"];
     thisThread = th;
+    // A position loaded after the shrink already has its outer ring walled off
+    st->boardShrunk = var->shrinkPly && var->shrinkRing
+                   && (st->wallSquares & var->shrinkRing) == var->shrinkRing;
+
     set_state(st);
 
     assert(pos_is_ok());
@@ -1789,6 +1793,7 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
     st->accumulator.computed[BLACK] = false;
     auto& dp                        = st->dirtyPiece;
     dp.dirty_num                    = 1;
+    st->shrunkThisMove              = false;
 
     Color  us       = sideToMove;
     Color  them     = ~us;
@@ -2344,11 +2349,72 @@ void Position::do_move(Move m, StateInfo& newSt, bool givesCheck) {
         k ^= Zobrist::wall[gating_square(m)];
     }
 
+    // Shrink the board: once the configured ply is reached, the outer ring of squares is
+    // removed together with every piece standing on it. Royal pieces are not taken off the
+    // board here, so that the engine never has to cope with a missing king; instead a king
+    // left on a removed square is adjudicated as a loss in is_immediate_game_end().
+    if (var->shrinkPly && gamePly == var->shrinkPly && !st->boardShrunk)
+    {
+        const Bitboard ring = var->shrinkRing;
+        st->boardShrunk     = true;
+        st->shrunkThisMove  = true;
+        st->shrinkRemovedBB = st->shrinkPromotedBB = 0;
+
+        // Castling is impossible on the reduced board (all castling squares lie on the ring)
+        for (Bitboard r = ring; r && st->castlingRights;)
+        {
+            Square rsq = pop_lsb(r);
+            if (castlingRightsMask[rsq])
+            {
+                k ^= Zobrist::castling[st->castlingRights];
+                st->castlingRights &= ~castlingRightsMask[rsq];
+                k ^= Zobrist::castling[st->castlingRights];
+            }
+        }
+
+        Bitboard doomed = ring & (pieces(WHITE) | pieces(BLACK)) & ~pieces(KING);
+        while (doomed)
+        {
+            Square rsq = pop_lsb(doomed);
+            Piece  rpc = piece_on(rsq);
+            Color  rc  = color_of(rpc);
+
+            if (type_of(rpc) != PAWN)
+                st->nonPawnMaterial[rc] -= PieceValue[MG][rpc];
+
+            st->shrinkRemovedBB |= rsq;
+            st->shrinkRemovedPiece[rsq] = rpc;
+            st->shrinkRemovedUnpromotedPiece[rsq] = unpromoted_piece_on(rsq);
+            if (is_promoted(rsq))
+                st->shrinkPromotedBB |= rsq;
+
+            remove_piece(rsq);
+            board[rsq] = NO_PIECE;
+
+            k ^= Zobrist::psq[rpc][rsq];
+            st->materialKey ^= Zobrist::psq[rpc][pieceCount[rpc]];
+            if (type_of(rpc) == PAWN)
+                st->pawnKey ^= Zobrist::psq[rpc][rsq];
+        }
+
+        // Turn the whole ring into wall squares
+        for (Bitboard w = ring & ~st->wallSquares; w;)
+            k ^= Zobrist::wall[pop_lsb(w)];
+        st->wallSquares |= ring;
+        byTypeBB[ALL_PIECES] |= ring;
+    }
+
     // Update the key with the final value
     st->key = k;
     // Calculate checkers bitboard (if move gives check)
-    st->checkersBB = givesCheck ? attackers_to(square<KING>(them), us) & pieces(us) : Bitboard(0);
-    assert(givesCheck == bool(st->checkersBB));
+    if (st->shrunkThisMove)
+        st->checkersBB =
+          count<KING>(them) ? attackers_to(square<KING>(them), us) & pieces(us) : Bitboard(0);
+    else
+    {
+        st->checkersBB = givesCheck ? attackers_to(square<KING>(them), us) & pieces(us) : Bitboard(0);
+        assert(givesCheck == bool(st->checkersBB));
+    }
 
     sideToMove = ~sideToMove;
 
@@ -2419,6 +2485,21 @@ void Position::undo_move(Move m) {
 
     // Reset wall squares
     byTypeBB[ALL_PIECES] ^= st->wallSquares ^ st->previous->wallSquares;
+
+    // Restore the pieces removed by the board shrink. Royal pieces stranded on the ring
+    // were never taken off the board, so their occupancy bit must be set again.
+    if (st->shrunkThisMove)
+    {
+        byTypeBB[ALL_PIECES] |= byColorBB[WHITE] | byColorBB[BLACK];
+        for (Bitboard b = st->shrinkRemovedBB; b;)
+        {
+            Square rsq = pop_lsb(b);
+            put_piece(st->shrinkRemovedPiece[rsq], rsq, bool(st->shrinkPromotedBB & rsq),
+                      st->shrinkRemovedUnpromotedPiece[rsq]);
+        }
+        // The moved piece itself may have been removed
+        pc = piece_on(to);
+    }
 
     // Add the blast pieces
     if (st->capturedPiece && (blast_on_capture() || var->petrifyOnCaptureTypes))
@@ -2593,6 +2674,7 @@ void Position::do_null_move(StateInfo& newSt) {
     st             = &newSt;
 
     st->dirtyPiece.dirty_num        = 0;
+    st->shrunkThisMove              = false;
     st->dirtyPiece.piece[0]         = NO_PIECE;  // Avoid checks in UpdateAccumulator()
     st->accumulator.computed[WHITE] = false;
     st->accumulator.computed[BLACK] = false;
@@ -3063,6 +3145,15 @@ bool Position::is_optional_game_end(Value& result, int ply, int countStarted) co
 /// It does not detect stalemates.
 
 bool Position::is_immediate_game_end(Value& result, int ply) const {
+
+    // Board shrink: a king left on a removed square is lost along with the square
+    if (var->shrinkPly && st->boardShrunk && (pieces(KING) & st->wallSquares))
+    {
+        bool own = pieces(sideToMove, KING) & st->wallSquares;
+        bool opp = pieces(~sideToMove, KING) & st->wallSquares;
+        result   = own && opp ? VALUE_DRAW : own ? mated_in(ply) : mate_in(ply);
+        return true;
+    }
 
     // Extinction
     // Extinction does not apply for pseudo-royal pieces, because they can not be captured

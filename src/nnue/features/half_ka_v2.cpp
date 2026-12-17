@@ -75,7 +75,7 @@ int HalfKAv2::update_cost(StateInfo* st) { return st->dirtyPiece.dirty_num; }
 int HalfKAv2::refresh_cost(const Position& pos) { return pos.count<ALL_PIECES>(); }
 
 bool HalfKAv2::requires_refresh(StateInfo* st, Color perspective) {
-    return st->dirtyPiece.piece[0] == make_piece(perspective, KING);
+    return st->dirtyPiece.piece[0] == make_piece(perspective, KING) || st->shrunkThisMove;
 }
 
 }  // namespace Stockfish::Eval::NNUE::Features

@@ -33,6 +33,8 @@
 
 namespace Stockfish {
 
+constexpr int TRAP_DOOR_PHASE_FEATURES = 25;
+
 /// Variant struct stores information needed to determine the rules of a variant.
 
 struct Variant {
@@ -112,6 +114,8 @@ struct Variant {
     WallingRule   wallingRule                  = NO_WALLING;
     Bitboard      wallingRegion[COLOR_NB]      = {AllSquares, AllSquares};
     bool          wallOrMove                   = false;
+    int           shrinkPly                    = 0;  // ply after which the outer ring is removed (0 = never)
+    Bitboard      shrinkRing                   = 0;  // derived in conclude(): squares removed by the shrink
     bool          seirawanGating               = false;
     bool          cambodianMoves               = false;
     Bitboard      diagonalLines                = 0;
